@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Configure {{ cfg.name if cfg else '' }}{% endblock %}
+{% block body %}
+<p><a href="/dashboard/t/{{ cfg.id }}">&larr; {{ cfg.name }}</a></p>
+<h1>Configuration</h1>
+<p class="muted">Same fields as <code>tenants/{{ cfg.id }}.yaml</code>. Saving validates everything (timezone, hours,
+phone numbers, services) and applies at once, with no redeploy. Restarts never overwrite these edits with the YAML file.</p>
+{% if saved %}<p class="ok">Saved.</p>{% endif %}
+{% if error %}<pre class="bad">{{ error }}</pre>{% endif %}
+<form method="post">
+  <textarea name="config" spellcheck="false" style="width:100%;min-height:70vh;font:13px/1.45 ui-monospace,Consolas,monospace;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink)">{{ text }}</textarea>
+  <p><button>Validate and save</button></p>
+</form>
+{% endblock %}

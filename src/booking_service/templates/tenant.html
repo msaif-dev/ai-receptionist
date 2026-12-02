@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}{{ cfg.name }}{% endblock %}
+{% block body %}
+<h1>{{ cfg.name }}</h1>
+{% if user == 'admin' %}<p><a href="/dashboard/t/{{ cfg.id }}/config">Edit configuration</a> &middot; <a href="/chat/{{ cfg.id }}">Open web chat</a></p>{% endif %}
+<div class="cards">
+  <div class="card"><div class="n">{{ stats.calls }}</div><div class="l">Calls and chats, 30 days</div></div>
+  <div class="card"><div class="n">{{ stats.booked }}</div><div class="l">Bookings, 30 days</div></div>
+  <div class="card"><div class="n">{{ stats.cancelled }}</div><div class="l">Cancellations, 30 days</div></div>
+  <div class="card"><div class="n">{{ stats.missed_texts }}</div><div class="l">Missed-call texts</div></div>
+  <div class="card"><div class="n">{{ stats.messages_open }}</div><div class="l">Open messages</div></div>
+  <div class="card"><div class="n">{{ stats.minutes }}</div><div class="l">Minutes this month{% if stats.cap %} / {{ stats.cap }}{% endif %}</div></div>
+</div>
+
+<h2>Upcoming appointments</h2>
+<div class="tbl"><table><tr><th>When</th><th>Service</th><th>With</th><th>Name</th><th>Phone</th><th>Ref</th><th>Source</th><th>Confirmed</th><th>Calendar</th></tr>
+{% for a in upcoming %}<tr><td>{{ a.when }}</td><td>{{ a.service }}</td><td>{{ a.provider }}</td><td>{{ a.name }}</td><td>{{ a.phone }}</td><td>{{ a.ref }}</td><td>{{ a.source }}</td><td>{{ 'yes' if a.confirmed else '' }}</td><td class="muted">{{ a.sync }}</td></tr>
+{% else %}<tr><td colspan="9" class="muted">No upcoming appointments.</td></tr>{% endfor %}
+</table></div>
+
+<h2>Recent calls and chats</h2>
+<div class="tbl"><table><tr><th>When</th><th>Channel</th><th>Caller</th><th>Duration</th><th>Intent</th><th>Outcome</th><th>Cost</th></tr>
+{% for c in calls %}<tr><td><a href="/dashboard/t/{{ cfg.id }}/calls/{{ c.id }}">{{ c.when }}</a></td><td>{{ c.channel }}</td><td>{{ c.phone }}</td><td>{% if c.duration is not none %}{{ c.duration }}s{% endif %}</td><td>{{ c.intent or '' }}</td><td>{{ c.outcome or 'in progress' }}</td><td>{{ c.cost }}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">No calls yet.</td></tr>{% endfor %}
+</table></div>
+
+<h2 id="messages">Messages taken</h2>
+<div class="tbl"><table><tr><th>When</th><th>Name</th><th>Phone</th><th>Message</th><th></th></tr>
+{% for b in taken %}<tr><td>{{ b.when }}</td><td>{{ b.name }}</td><td>{{ b.phone }}</td><td>{{ b.body }}</td>
+<td>{% if b.handled %}<span class="ok">Handled</span>{% else %}<form method="post" action="/dashboard/t/{{ cfg.id }}/messages/{{ b.id }}/handled"><button>Mark handled</button></form>{% endif %}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">No messages.</td></tr>{% endfor %}
+</table></div>
+
+<h2>Texts and emails sent</h2>
+<div class="tbl"><table><tr><th>When</th><th>Channel</th><th>Template</th><th>To</th><th>Status</th></tr>
+{% for x in outbound %}<tr><td>{{ x.when }}</td><td>{{ x.channel }}</td><td>{{ x.template }}</td><td>{{ x.to }}</td><td class="{{ 'bad' if x.status == 'failed' else ('muted' if x.status in ('simulated', 'skipped') else 'ok') }}">{{ x.status }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">Nothing sent yet.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

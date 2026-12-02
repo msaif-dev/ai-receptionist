@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Call {{ call.id }}{% endblock %}
+{% block body %}
+<p><a href="/dashboard/t/{{ cfg.id }}">&larr; {{ cfg.name }}</a></p>
+<h1>{{ call.channel|capitalize }} on {{ call.when }}</h1>
+<div class="cards">
+  <div class="card"><div class="l">Caller</div><div>{{ call.phone or 'withheld' }}</div></div>
+  <div class="card"><div class="l">Duration</div><div>{{ call.duration or 0 }}s</div></div>
+  <div class="card"><div class="l">Intent</div><div>{{ call.intent or '-' }}</div></div>
+  <div class="card"><div class="l">Outcome</div><div>{{ call.outcome or 'in progress' }}</div></div>
+  <div class="card"><div class="l">Cost</div><div>{{ '$%.3f'|format(call.cost) if call.cost is not none else '-' }}</div></div>
+  <div class="card"><div class="l">Ended</div><div>{{ call.ended_reason or '-' }}</div></div>
+</div>
+{% if call.recording_url %}<p><a href="{{ call.recording_url }}" rel="noreferrer">Recording</a></p>{% endif %}
+{% if call.summary %}<h2>Summary</h2><pre>{{ call.summary }}</pre>{% endif %}
+<h2>Actions</h2>
+<div class="tbl"><table><tr><th>At</th><th>Tool</th><th>Result</th><th>ms</th><th>Arguments (masked)</th></tr>
+{% for t in tools %}<tr><td>{{ t.at }}</td><td>{{ t.tool }}</td><td class="{{ 'bad' if t.status == 'error' else '' }}">{{ t.code }}</td><td>{{ t.ms }}</td><td class="muted">{{ t.args }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">No actions.</td></tr>{% endfor %}
+</table></div>
+<h2>Transcript</h2>
+<pre>{{ call.transcript or 'No transcript stored (chat history lives in the conversation store; transcripts are purged after the retention period).' }}</pre>
+{% endblock %}

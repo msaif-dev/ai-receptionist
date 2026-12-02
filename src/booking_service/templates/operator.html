@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Operator view{% endblock %}
+{% block body %}
+<h1>All businesses (last 30 days)</h1>
+<div class="tbl"><table>
+<tr><th>Business</th><th>Status</th><th>Calls</th><th>Minutes</th><th>This month / cap</th><th>Cost</th><th>$/min</th><th>Bookings</th><th>Tool errors</th><th>Missed-call texts</th><th>Outcomes</th></tr>
+{% for t in metrics.tenants %}
+<tr>
+  <td><a href="/dashboard/t/{{ t.id }}">{{ t.name }}</a><div class="muted">{{ t.id }}</div></td>
+  <td><span class="pill {{ 'ok' if t.status == 'active' else 'warn' }}">{{ t.status }}</span></td>
+  <td>{{ t.calls }}</td><td>{{ t.minutes }}</td>
+  <td class="{{ 'bad' if t.minutes_cap and t.minutes_this_month >= 0.8 * t.minutes_cap else '' }}">{{ t.minutes_this_month }} / {{ t.minutes_cap or 'no cap' }}</td>
+  <td>${{ '%.2f'|format(t.cost_usd) }}</td><td>{{ t.cost_per_minute if t.cost_per_minute is not none else '-' }}</td>
+  <td>{{ t.appointments_created }}</td><td class="{{ 'bad' if t.tool_errors else '' }}">{{ t.tool_errors }}</td><td>{{ t.missed_call_texts }}</td>
+  <td class="muted">{% for k, v in t.outcomes.items() %}{{ k }}: {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+</tr>
+{% endfor %}
+</table></div>
+<h2>Booking-service latency</h2>
+<div class="tbl"><table><tr><th>Tool</th><th>Calls</th><th>p50 ms</th><th>p95 ms</th><th>Errors</th></tr>
+{% for name, t in metrics.tools.items() %}
+<tr><td>{{ name }}</td><td>{{ t.count }}</td><td>{{ t.p50_ms }}</td><td class="{{ 'bad' if t.p95_ms and t.p95_ms > 800 else '' }}">{{ t.p95_ms }}</td><td>{{ t.errors }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">No tool calls yet.</td></tr>
+{% endfor %}
+</table></div>
+{% endblock %}
