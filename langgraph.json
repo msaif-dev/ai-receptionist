@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "appointment_agent": "./src/appointment_agent/graph.py:appointment_agent_graph"
+  },
+  "env": ".env"
+}
