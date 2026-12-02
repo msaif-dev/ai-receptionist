@@ -1,0 +1,50 @@
+name: ai-receptionist
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_DB: receptionist
+      POSTGRES_USER: receptionist
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (no default password)}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./backups:/backups
+    ports:
+      - "127.0.0.1:5433:5432"  # local access only, for psql and backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U receptionist -d receptionist"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://receptionist:${POSTGRES_PASSWORD}@db:5432/receptionist
+      # Model keys can come from the host environment instead of .env.
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Public HTTPS URL for Vapi/Twilio webhooks while testing:
+  #   docker compose --profile tunnel up -d && docker compose logs cloudflared | grep trycloudflare
+  # Then set PUBLIC_BASE_URL in .env to that URL and `docker compose up -d app`.
+  cloudflared:
+    image: cloudflare/cloudflared:2024.12.2
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate --url http://app:8000
+    depends_on:
+      - app
+
+volumes:
+  db-data:
