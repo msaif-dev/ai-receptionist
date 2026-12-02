@@ -1,0 +1,57 @@
+# Demo tenant 2: a US home-services business (no healthcare compliance in the path).
+id: demo-plumbing
+name: Rapid Flow Plumbing
+business_type: plumbing company
+timezone: America/New_York
+region: US
+locale: en-US
+assistant_name: Alex
+phone_number: "+1 212 555 0170"
+business_phone: "+1 212 555 0171"
+transfer_number: "+1 212 555 0172"
+notification_email: dispatch@example.com
+greeting: >-
+  Thanks for calling Rapid Flow Plumbing. I'm Alex, an AI assistant. How can I help?
+recording_notice: This call may be recorded.
+address: 400 Example Avenue, New York, NY 10001
+hours:
+  mon: [["07:00", "19:00"]]
+  tue: [["07:00", "19:00"]]
+  wed: [["07:00", "19:00"]]
+  thu: [["07:00", "19:00"]]
+  fri: [["07:00", "19:00"]]
+  sat: [["08:00", "14:00"]]
+holidays:
+  - {date: 2026-12-25, note: Christmas Day}
+  - {date: 2027-01-01, note: New Year's Day}
+rules:
+  min_notice_minutes: 60
+  max_days_ahead: 30
+  cancellation_cutoff_hours: 4
+  slot_step_minutes: 30
+services:
+  - {id: estimate, name: Free estimate visit, duration_minutes: 60, buffer_minutes: 30, aliases: [estimate, quote visit]}
+  - {id: drain, name: Drain cleaning, duration_minutes: 90, buffer_minutes: 30, aliases: [blocked drain, clog, drain], price: "from $149"}
+  - {id: water-heater, name: Water heater service, duration_minutes: 120, buffer_minutes: 30, aliases: [water heater, boiler, hot water], price: "from $199"}
+providers:
+  - {id: van-1, name: Van 1}
+  - {id: van-2, name: Van 2}
+faqs:
+  - question: Which areas do you cover?
+    answer: We cover Manhattan, Brooklyn and Queens.
+    keywords: [area, areas, cover, brooklyn, queens, manhattan, serve]
+  - question: Are you licensed and insured?
+    answer: Yes, we're fully licensed and insured in New York.
+    keywords: [licensed, insured, license, insurance]
+emergency_keywords: [gas leak, smell gas, flooding, burst pipe, sparks, electrical fire]
+emergency_message: >-
+  If you smell gas or there's a risk to safety, leave the building and call 911 now.
+  For a burst pipe, turn off the main water valve. I can put you through to our emergency line straight away.
+price_list_enabled: true
+reminders_hours_before: [24, 2]
+missed_call_text_back: true
+retention_days: 90
+minutes_cap: 1500
+voice: {provider: vapi, voice_id: Elliot, model_provider: openai, model: gpt-4o-mini}
+calendar: {provider: none}
+channels: {web_chat: true, whatsapp: false}

@@ -1,0 +1,81 @@
+# TEMPLATE: copy to tenants/<id>.yaml (or run scripts/new_tenant.py) and replace every value.
+# Files starting with '_' are ignored by the loader.
+id: CHANGE-ME
+name: CHANGE ME
+business_type: dental clinic
+timezone: Europe/London
+region: GB
+locale: en-GB
+assistant_name: Sam
+phone_number: "+44 20 7946 0100"      # the number the AI answers (set to your Vapi number)
+business_phone: "+44 20 7946 0101"    # main line: calls forward here if the system fails
+transfer_number: "+44 20 7946 0102"   # front desk, for transfers during staffed hours
+notification_email: frontdesk@example.com
+greeting: >-
+  Thank you for calling Bright Smile Dental. I'm Sam, the practice's AI assistant.
+  How can I help you today?
+recording_notice: This call is recorded for quality and training.
+address: 12 Example Street, London, W1A 1AA
+hours:
+  mon: [["09:00", "17:30"]]
+  tue: [["09:00", "17:30"]]
+  wed: [["09:00", "13:00"], ["14:00", "19:00"]]
+  thu: [["09:00", "17:30"]]
+  fri: [["09:00", "16:00"]]
+  sat: [["09:00", "12:00"]]
+staffed_hours:
+  mon: [["09:00", "17:00"]]
+  tue: [["09:00", "17:00"]]
+  wed: [["09:00", "18:30"]]
+  thu: [["09:00", "17:00"]]
+  fri: [["09:00", "15:30"]]
+holidays:
+  - {date: 2026-12-25, note: Christmas Day}
+  - {date: 2026-12-26, note: Boxing Day}
+  - {date: 2027-01-01, note: New Year's Day}
+rules:
+  min_notice_minutes: 120
+  max_days_ahead: 60
+  cancellation_cutoff_hours: 24
+  slot_step_minutes: 15
+services:
+  - {id: checkup, name: Check-up, duration_minutes: 30, buffer_minutes: 10, aliases: [check up, exam, examination]}
+  - {id: hygiene, name: Hygienist cleaning, duration_minutes: 45, buffer_minutes: 15, aliases: [cleaning, scale and polish, hygienist]}
+  - {id: filling, name: Filling, duration_minutes: 60, buffer_minutes: 15}
+  - {id: whitening-consult, name: Whitening consultation, duration_minutes: 20, buffer_minutes: 5, aliases: [whitening]}
+providers:
+  - {id: dr-patel, name: Dr Patel}
+  - {id: dr-okafor, name: Dr Okafor}
+faqs:
+  - question: Is there parking?
+    answer: There's a pay-and-display car park on Example Street, two minutes' walk away. We have no parking of our own.
+    keywords: [parking, park, car]
+  - question: Do you accept NHS patients?
+    answer: We are a private practice and don't take NHS appointments.
+    keywords: [nhs]
+  - question: Is the practice wheelchair accessible?
+    answer: Yes. We have step-free access and a ground-floor surgery.
+    keywords: [wheelchair, accessible, access, disabled, step]
+  - question: What should I bring to my first visit?
+    answer: Please bring a list of any medicines you take and arrive ten minutes early to fill in a form.
+    keywords: [bring, first, new patient, form]
+emergency_keywords:
+  - severe bleeding
+  - can't stop bleeding
+  - difficulty breathing
+  - can't breathe
+  - swelling in my throat
+  - face is swelling
+  - unconscious
+  - chest pain
+emergency_message: >-
+  That sounds like it could be a medical emergency. Please hang up and call 999 now.
+  If you'd like, I can put you straight through to the practice team instead.
+price_list_enabled: false
+reminders_hours_before: [24, 2]
+missed_call_text_back: true
+retention_days: 90
+minutes_cap: 2000
+voice: {provider: vapi, voice_id: Elliot, model_provider: openai, model: gpt-4o-mini}
+calendar: {provider: none}
+channels: {web_chat: true, whatsapp: false}
