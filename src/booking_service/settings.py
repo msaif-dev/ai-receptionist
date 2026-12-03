@@ -53,9 +53,17 @@ class Settings(BaseSettings):
     smtp_from: str = "receptionist@example.com"
     smtp_starttls: bool = True
 
-    # Google Calendar
+    # Google Calendar: a shared service account, and/or per-tenant OAuth (section 5.2)
     google_service_account_file: str = ""
     google_service_account_json: str = ""
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
+
+    # Encrypts per-tenant credentials at rest (Fernet key)
+    credentials_key: str = ""
+
+    # Streamlit UI (only used for links in emails/pages)
+    ui_url: str = "http://localhost:8501"
 
     # Text agent model
     agent_model: str = "google_genai:gemini-2.5-flash"
@@ -126,6 +134,10 @@ def validate_for_startup(s: Settings) -> list[str]:
         warnings.append("SMTP_HOST not set: emails are SIMULATED (stored, not sent).")
     if not (s.google_service_account_file or s.google_service_account_json):
         warnings.append("Google service account not set: tenants with calendar.provider=google cannot sync.")
+    if not s.credentials_key:
+        warnings.append("CREDENTIALS_KEY not set: per-business Google sign-in and CRM tokens cannot be stored.")
+    if not s.vapi_api_key:
+        warnings.append("VAPI_API_KEY not set: outbound calls are SIMULATED and recordings can't be deleted at Vapi.")
     if not s.alert_email and not s.alert_webhook_url:
         warnings.append("ALERT_EMAIL / ALERT_WEBHOOK_URL not set: alerts only go to the log.")
 
