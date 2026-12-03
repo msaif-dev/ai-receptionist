@@ -1,0 +1,13 @@
+# Streamlit front end. Talks to the booking service over HTTP (BACKEND_URL); no database access.
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+RUN useradd --create-home --uid 10001 app \
+ && pip install "streamlit>=1.50" "pandas>=2.2" "httpx>=0.27" "pyyaml>=6.0"
+COPY ui ./ui
+COPY .streamlit ./.streamlit
+USER app
+EXPOSE 8501
+HEALTHCHECK --interval=15s --timeout=4s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"
+CMD ["streamlit", "run", "ui/app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true", "--browser.gatherUsageStats=false"]

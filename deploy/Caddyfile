@@ -1,0 +1,12 @@
+# Production HTTPS (P3-5). Caddy obtains and renews certificates automatically.
+# Set API_DOMAIN and UI_DOMAIN in .env, point both DNS records at this server, then:
+#   docker compose --profile prod up -d
+{$API_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8000
+}
+
+{$UI_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy ui:8501
+}

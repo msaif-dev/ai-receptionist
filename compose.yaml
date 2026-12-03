@@ -36,6 +36,20 @@ services:
       db:
         condition: service_healthy
 
+  # Streamlit front end: customer chat, business pages, operator pages.
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    restart: unless-stopped
+    environment:
+      BACKEND_URL: http://app:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      app:
+        condition: service_healthy
+
   # Public HTTPS URL for Vapi/Twilio webhooks while testing:
   #   docker compose --profile tunnel up -d && docker compose logs cloudflared | grep trycloudflare
   # Then set PUBLIC_BASE_URL in .env to that URL and `docker compose up -d app`.
@@ -46,5 +60,25 @@ services:
     depends_on:
       - app
 
+  # Production HTTPS with automatic certificates (P3-5): set API_DOMAIN and UI_DOMAIN in .env, then
+  #   docker compose --profile prod up -d
+  caddy:
+    image: caddy:2.8.4
+    profiles: ["prod"]
+    restart: unless-stopped
+    environment:
+      API_DOMAIN: ${API_DOMAIN:-}
+      UI_DOMAIN: ${UI_DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - app
+      - ui
+
 volumes:
   db-data:
+  caddy-data:

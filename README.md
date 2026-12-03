@@ -1,51 +1,68 @@
 # AI Receptionist
 
 Answers a business's phone (through Vapi) and chat (web and WhatsApp). It books, reschedules and cancels
-appointments against rules enforced in code, confirms by SMS, hands over to a human when needed, and
-shows the owner what happened on every call.
+appointments against rules enforced in code, confirms by SMS, hands over to a human when needed, makes
+reminder and recall calls, and shows the business and the operator what happened on every call.
 
 ```
 Caller ──phone──> Vapi (speech, turn-taking, transfer) ──signed webhooks──┐
-Web chat / WhatsApp ──> LangGraph agent (in-process) ─────────────────────┤
+Web chat / WhatsApp / Streamlit chat ──> LangGraph agent (in-process) ────┤
                                                                           ▼
                                    Booking service (FastAPI, this repo)
-                     availability · book · reschedule · cancel · lookup · messages
-                       rules engine · idempotency · tenant scoping · outbox
-                         │                 │                    │
-                     Postgres        Calendar adapter     SMS / email adapter
-               (source of truth,     (Google; optional)   (Twilio, SMTP; simulated
-                overlap constraint)                        when no keys are set)
+                availability · book · reschedule · cancel · queue · messages · outbound calls
+                rules engine · confirmation and ownership checks · idempotency · tenant scoping
+                         │                 │                    │               │
+                     Postgres        Calendar adapter     SMS / email      CRM adapter
+               (source of truth,     (Google, per-business  (Twilio, SMTP)  (webhook, HubSpot)
+                overlap constraint)   OAuth)
+                         ▲
+              Streamlit UI (ui/) ── portal API ──┘
 ```
 
-* `src/booking_service/`: the service: tools, Vapi webhooks, chat, admin API, dashboard, jobs.
+* `src/booking_service/`: the service: tools, Vapi webhooks, chat, portal and admin API, dashboard, jobs.
 * `src/appointment_agent/`: the LangGraph text agent. It uses the same tools and prompt as voice.
-* `tenants/*.yaml`: one file per business. It seeds the database, which you can then edit through the admin API.
+* `ui/`: the **Streamlit front end** (customer chat, business pages, operator pages).
+* `tenants/*.yaml`: one file per business. It seeds the database, which you can then edit in the UI or the admin API.
 
 ## Run it (Docker, recommended)
 
 ```sh
-cp .env.example .env        # then set POSTGRES_PASSWORD, ADMIN_API_KEY, VAPI_SECRET, GOOGLE_API_KEY
+cp .env.example .env        # set POSTGRES_PASSWORD, ADMIN_API_KEY, VAPI_SECRET, CREDENTIALS_KEY, GOOGLE_API_KEY
 docker compose up -d --build
-curl http://localhost:8000/ready
 ```
 
-| What | Where |
-|---|---|
-| API docs | http://localhost:8000/docs |
-| Web chat (demo tenant) | http://localhost:8000/chat/demo-dental |
-| Operator dashboard | http://localhost:8000/dashboard (user `admin`, password = `ADMIN_API_KEY`) |
-| Owner dashboard | Set a password: `POST /admin/tenants/demo-dental/dashboard-password`, then log in as `demo-dental` |
+| What | Where | Sign-in |
+|---|---|---|
+| **Streamlit app** (start here) | http://localhost:8501 | Chat is open; staff sign in with `admin` + `ADMIN_API_KEY`, or a business id + its owner password |
+| API docs | http://localhost:8000/docs | Endpoints need `X-Admin-Key` or `X-API-Key` |
+| Embeddable web chat | http://localhost:8000/chat/demo-dental | none |
+| Lightweight dashboard | http://localhost:8000/dashboard | same as the Streamlit app |
 
-Without Twilio or SMTP keys, texts and emails are **simulated**: they are stored and appear on the
-dashboard as `simulated`, but nothing is sent. The app refuses to start with `APP_ENV=production` if it is
-unsafe: default passwords, SQLite, missing secrets, or a non-https URL.
+### The Streamlit app
+
+| Page | Who | What |
+|---|---|---|
+| Chat with the assistant | everyone | Talk to a business's assistant as a customer would (book, move, cancel, questions) |
+| Overview | owner, operator | Calls, chats, bookings, booking-completion rate, no-shows, daily activity charts, call outcomes, this month's usage |
+| Appointments | owner, operator | Search; book for a customer (with live free slots); move, cancel, mark completed or no-show |
+| Calls and chats | owner, operator | Every conversation: outcome, actions taken, transcript, cost, response time |
+| Messages and texts | owner, operator | Messages and callback requests for the team; every text and email sent |
+| Walk-ins and waiting list | owner, operator | Walk-in queue (add, served, left) and the waiting list |
+| Customers | owner, operator | Customers, language, verified number, opt-outs; GDPR erasure (operator) |
+| Settings | owner (read-only), operator | Business details, hours, services, FAQs, rules, languages; full YAML for everything else |
+| All businesses | operator | Usage, cost per minute, latency, alerts, billing with CSV, add a business, owner passwords, API keys, Google Calendar link, CRM credentials, jobs |
+
+Without Twilio, SMTP or Vapi keys, texts, emails and outbound calls are **simulated**: they are stored
+and shown in the app, but nothing is sent. With `APP_ENV=production` the app refuses to start if it is
+unsafe (default passwords, SQLite, missing secrets, non-https URL).
 
 ## Run it without Docker
 
 ```sh
-uv venv && uv pip install -e ".[dev]"      # or: python -m venv .venv && pip install -e ".[dev]"
+uv venv && uv pip install -e ".[dev]"      # includes the Streamlit UI dependencies
 cp .env.example .env                       # SQLite is used when DATABASE_URL is unset
-.venv/Scripts/uvicorn booking_service.app:app --reload     # Windows; use .venv/bin on macOS/Linux
+.venv/Scripts/uvicorn booking_service.app:app --reload      # API on :8000 (Windows; .venv/bin elsewhere)
+.venv/Scripts/streamlit run ui/app.py                       # UI on :8501, BACKEND_URL defaults to :8000
 ```
 
 ## Try a phone call without a phone
@@ -54,33 +71,25 @@ cp .env.example .env                       # SQLite is used when DATABASE_URL is
 python scripts/simulate_call.py --flow all         # assistant-request, tool calls, end-of-call report
 ```
 
-This sends the same signed webhooks Vapi would send. You can then see each call, its outcome, cost and
-actions on the dashboard.
-
 ## Connect a real phone number (Vapi)
 
-1. Expose the server over HTTPS. In production, deploy behind TLS. For testing, use
-   `docker compose --profile tunnel up -d` and take the `trycloudflare.com` URL from
-   `docker compose logs cloudflared`.
-2. Set `PUBLIC_BASE_URL` to that URL and `VAPI_SECRET` to a long random string in `.env`, then run
-   `docker compose up -d app`.
-3. In Vapi, buy or import a number. Set the tenant's `phone_number` to it (in YAML or through the admin API).
+1. Expose the API over HTTPS: `docker compose --profile prod up -d` with `API_DOMAIN` and `UI_DOMAIN`
+   set, or for testing `docker compose --profile tunnel up -d`.
+2. Set `PUBLIC_BASE_URL`, `VAPI_SECRET` and `VAPI_API_KEY` in `.env`, then run `docker compose up -d app`.
+3. Set the business's `phone_number` (Settings → Advanced) to the Vapi number.
 4. Run `python scripts/provision_vapi.py demo-dental --phone-number-id <id> --apply`. This sets the
-   server URL, the secret header and the **fallback to the business line**.
-5. Call the number.
+   server URL, the secret and the fallback to the business line.
+5. For outbound calls, set `outbound.enabled: true` and `outbound.phone_number_id`.
 
 ## Tests
 
 ```sh
-pytest                                   # 130+ tests on SQLite, about 1 minute
-TEST_DB=postgres pytest                  # whole suite on Postgres (TEST_POSTGRES_URL or .env.test)
-pytest --cov=booking_service             # coverage (currently about 91%)
+pytest                                   # 198 tests on SQLite (incl. 49 conversation scenarios and the UI)
+TEST_DB=postgres pytest                  # the same on Postgres (TEST_POSTGRES_URL or .env.test)
+pytest --cov=booking_service             # coverage (about 90%)
 RUN_LIVE_TESTS=1 pytest tests/live       # real-model checks (uses AGENT_MODEL and its key)
-ruff check src tests scripts && mypy src
+ruff check src tests scripts ui && mypy src ui
 ```
-
-`tests/conversation` holds 45 scripted dialogues running through the real graph, tools and database with a
-scripted model. `tests/live` checks the model's own judgment.
 
 ## Tenant API
 
@@ -96,8 +105,3 @@ curl -X POST localhost:8000/api/v1/tools/check_availability -H "X-API-Key: rk_..
 Optional request signing: rotate a secret with `POST /admin/tenants/{id}/signing-secret`. Every
 request then needs `X-Timestamp` and an `X-Signature` header holding a hex HMAC-SHA256 of
 `"<timestamp>.<raw body>"`.
-
-## LangGraph Studio
-
-`langgraph.json` registers `appointment_agent`. Run `langgraph dev` and pass
-`{"tenant_id": "demo-dental"}` as the configurable.
