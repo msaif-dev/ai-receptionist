@@ -66,9 +66,30 @@ def to_local(t: dt.datetime, tz: ZoneInfo) -> dt.datetime:
     return t.astimezone(tz)
 
 
-def speak(t: dt.datetime, tz: ZoneInfo) -> str:
+_DAYS = {
+    "es": ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"],
+    "ar": ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"],
+    "ur": ["پیر", "منگل", "بدھ", "جمعرات", "جمعہ", "ہفتہ", "اتوار"],
+}
+_MONTHS = {
+    "es": ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
+           "noviembre", "diciembre"],
+    "ar": ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر",
+           "ديسمبر"],
+    "ur": ["جنوری", "فروری", "مارچ", "اپریل", "مئی", "جون", "جولائی", "اگست", "ستمبر", "اکتوبر", "نومبر", "دسمبر"],
+}
+
+
+def speak(t: dt.datetime, tz: ZoneInfo, lang: str = "en") -> str:
     """Human wording for speech and messages, e.g. 'Tuesday 8 December at 2:30 PM'."""
     lt = t.astimezone(tz)
+    if lang in _DAYS:
+        day, month, hm = _DAYS[lang][lt.weekday()], _MONTHS[lang][lt.month - 1], lt.strftime("%H:%M")
+        if lang == "es":
+            return f"{day} {lt.day} de {month} a las {hm}"
+        if lang == "ar":
+            return f"{day} {lt.day} {month} الساعة {hm}"
+        return f"{day} {lt.day} {month}، {hm} بجے"
     clock = lt.strftime("%I:%M %p").lstrip("0")
     if clock.endswith(":00 AM") or clock.endswith(":00 PM"):
         clock = clock.replace(":00", "")

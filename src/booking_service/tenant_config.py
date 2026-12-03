@@ -26,6 +26,7 @@ from booking_service import models as m
 log = logging.getLogger(__name__)
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+SUPPORTED_LANGUAGES = {"en", "es", "ar", "ur"}
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
@@ -87,6 +88,62 @@ class VoiceCfg(_Strict):
     model: str = "gpt-4o-mini"
     silence_timeout_s: int = 20
     max_duration_s: int = 900
+    # Optional speech-to-text settings passed to the voice platform as-is, e.g. a multilingual
+    # transcriber: {"provider": "deepgram", "model": "nova-3", "language": "multi"}.
+    transcriber: dict[str, Any] | None = None
+    # Extra assistant fields passed through unchanged (e.g. a model fallback once verified with Vapi).
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class QueueCfg(_Strict):
+    """Walk-in queue (FR-23)."""
+
+    enabled: bool = False
+    avg_minutes_per_customer: int = Field(default=15, ge=1, le=240)
+    notify_at_position: int = Field(default=2, ge=1, le=20)
+
+
+class RecallCampaignCfg(_Strict):
+    """Outbound recall: call people whose last visit for a service is older than N months (FR-28)."""
+
+    id: str
+    service: str
+    months_since_last: int = Field(default=6, ge=1, le=60)
+    message: str = ("Hello {name}, this is {assistant} from {business}. It's been a while since your last "
+                    "{service}. Would you like me to book your next one?")
+    active: bool = True
+
+
+class OutboundCfg(_Strict):
+    """Outbound reminder and recall calls from fixed templates (FR-28)."""
+
+    enabled: bool = False
+    phone_number_id: str | None = None  # the voice platform's id of the number calls come from
+    calling_hours: list[list[str]] = Field(default_factory=lambda: [["09:00", "19:00"]])
+    calling_days: list[str] = Field(default_factory=lambda: ["mon", "tue", "wed", "thu", "fri"])
+    max_attempts: int = Field(default=2, ge=1, le=5)
+    retry_after_minutes: int = Field(default=120, ge=10)
+    reminder_calls_hours_before: list[int] = Field(default_factory=list)
+    reminder_message: str = ("Hello {name}, this is {assistant} from {business}, calling to remind you about "
+                             "your {service} on {when}. Can you still make it?")
+    recall_campaigns: list[RecallCampaignCfg] = Field(default_factory=list)
+
+
+class CrmCfg(_Strict):
+    """Where bookings and caller details are written (FR-37). Secrets are stored encrypted, not here."""
+
+    provider: Literal["none", "webhook", "hubspot"] = "none"
+    url: str | None = None  # webhook target
+
+
+class PlanCfg(_Strict):
+    """Pricing for usage reports and invoices (FR-38)."""
+
+    monthly_fee: float = 0.0
+    included_minutes: int = 0
+    overage_per_minute: float = 0.0
+    sms_price: float = 0.0
+    currency: str = "USD"
 
 
 class CalendarCfg(_Strict):
@@ -140,6 +197,22 @@ class TenantConfig(_Strict):
     calendar: CalendarCfg = Field(default_factory=CalendarCfg)
     channels: ChannelsCfg = Field(default_factory=ChannelsCfg)
     booking_link: str | None = None
+    # Languages the assistant may switch to when the caller does (FR-10). First = default.
+    languages: list[str] = Field(default_factory=lambda: ["en"])
+    # Topics that always go to a person (FR-29 "when the tenant's rules require it").
+    transfer_topics: list[str] = Field(default_factory=list)
+    # Used for emergencies outside staffed hours (FR-31). Empty = tell the caller to call emergency services.
+    emergency_transfer_number: str | None = None
+    # Per-tenant text-agent model, overriding AGENT_MODEL / AGENT_FALLBACK_MODEL (section 5.2).
+    agent_model: str | None = None
+    agent_fallback_model: str | None = None
+    # Web chat: prove the phone number with a texted code before booking (NFR-12).
+    chat_phone_verification: bool = True
+    cost_per_minute_target: float = 0.15
+    walk_in_queue: QueueCfg = Field(default_factory=QueueCfg)
+    outbound: OutboundCfg = Field(default_factory=OutboundCfg)
+    crm: CrmCfg = Field(default_factory=CrmCfg)
+    plan: PlanCfg = Field(default_factory=PlanCfg)
 
     @field_validator("id")
     @classmethod
@@ -174,7 +247,7 @@ class TenantConfig(_Strict):
 
     @model_validator(mode="after")
     def _numbers_and_refs(self) -> TenantConfig:
-        for attr in ("phone_number", "business_phone", "transfer_number", "sms_from"):
+        for attr in ("phone_number", "business_phone", "transfer_number", "sms_from", "emergency_transfer_number"):
             val = getattr(self, attr)
             if val:
                 setattr(self, attr, to_e164(val, self.region))
@@ -182,6 +255,17 @@ class TenantConfig(_Strict):
             self.channels.whatsapp_number = to_e164(self.channels.whatsapp_number, self.region)
         if not self.services:
             raise ValueError("at least one service is required")
+        bad_lang = [x for x in self.languages if x not in SUPPORTED_LANGUAGES]
+        if not self.languages or bad_lang:
+            raise ValueError(f"languages must be a non-empty subset of {sorted(SUPPORTED_LANGUAGES)}")
+        for c in self.outbound.recall_campaigns:
+            if self.service(c.service) is None:
+                raise ValueError(f"recall campaign {c.id}: unknown service {c.service!r}")
+        for d in self.outbound.calling_days:
+            if d not in WEEKDAYS:
+                raise ValueError(f"outbound.calling_days: unknown weekday {d!r}")
+        if self.crm.provider == "webhook" and not (self.crm.url or "").startswith("https://"):
+            raise ValueError("crm.url must be an https:// URL for the webhook provider")
         ids = [s.id for s in self.services]
         if len(ids) != len(set(ids)):
             raise ValueError("service ids must be unique")
@@ -247,7 +331,9 @@ _SETTINGS_FIELDS = {
     "region", "locale", "assistant_name", "business_type", "sms_from", "greeting", "recording_notice",
     "address", "rules", "emergency_keywords", "emergency_message", "price_list_enabled",
     "reminders_hours_before", "missed_call_text_back", "retention_days", "voice", "calendar",
-    "channels", "booking_link",
+    "channels", "booking_link", "languages", "transfer_topics", "emergency_transfer_number", "agent_model",
+    "agent_fallback_model", "chat_phone_verification", "cost_per_minute_target", "walk_in_queue", "outbound",
+    "crm", "plan",
 }
 
 
@@ -267,6 +353,7 @@ def save_to_db(session: Session, cfg: TenantConfig, actor: str = "system") -> m.
     tenant.notification_email = cfg.notification_email
     tenant.minutes_cap = cfg.minutes_cap
     tenant.settings = {k: data[k] for k in _SETTINGS_FIELDS}
+    tenant.config_version = (tenant.config_version or 0) + 1
     session.flush()
 
     session.execute(delete(m.TenantHours).where(m.TenantHours.tenant_id == cfg.id))
@@ -345,7 +432,9 @@ def read_from_db(session: Session, tenant_id: str) -> TenantConfig | None:
 # Cache (configs are read on every tool call)
 # --------------------------------------------------------------------------------------
 
-_cache: dict[str, TenantConfig] = {}
+# tenant id -> (config_version, config). Each worker process has its own copy; a cheap version
+# check on every read means an edit made through any worker is picked up by all of them.
+_cache: dict[str, tuple[int, TenantConfig]] = {}
 _lock = threading.Lock()
 
 
@@ -358,15 +447,27 @@ def invalidate(tenant_id: str | None = None) -> None:
 
 
 def get_config(session: Session, tenant_id: str) -> TenantConfig | None:
+    version = session.scalar(select(m.Tenant.config_version).where(m.Tenant.id == tenant_id))
+    if version is None:
+        invalidate(tenant_id)
+        return None
     with _lock:
         hit = _cache.get(tenant_id)
-    if hit is not None:
-        return hit
+    if hit is not None and hit[0] == version:
+        return hit[1]
     cfg = read_from_db(session, tenant_id)
     if cfg is not None:
         with _lock:
-            _cache[tenant_id] = cfg
+            _cache[tenant_id] = (version, cfg)
     return cfg
+
+
+def bump_version(session: Session, tenant_id: str) -> None:
+    """Mark a tenant's config as changed (for changes made outside save_to_db)."""
+    t = session.get(m.Tenant, tenant_id)
+    if t is not None:
+        t.config_version = (t.config_version or 0) + 1
+    invalidate(tenant_id)
 
 
 def tenant_by_phone(session: Session, number: str) -> str | None:
