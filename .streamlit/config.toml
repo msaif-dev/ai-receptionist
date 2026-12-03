@@ -1,0 +1,10 @@
+[server]
+headless = true
+# The UI only calls the booking service; XSRF protection stays on for its own forms.
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
