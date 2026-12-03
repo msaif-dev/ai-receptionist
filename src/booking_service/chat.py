@@ -1,4 +1,9 @@
-"""Text channels: web chat (FR-09) and WhatsApp/SMS replies via Twilio, all through the LangGraph agent."""
+"""Text channels: web chat (FR-09) and WhatsApp/SMS replies via Twilio, all through the LangGraph agent.
+
+Each conversation's call record uses the same id as the agent thread (`<tenant>:<channel>:<session>`),
+which is also the session id the tools log under, so the dashboard shows every chat's tools,
+intent, outcome and transcript (NFR-15).
+"""
 
 from __future__ import annotations
 
@@ -73,16 +78,36 @@ def reset_graph(graph: Any = None) -> None:
     _graph = graph
 
 
+def thread_id(tenant_id: str, channel: str, session: str) -> str:
+    return f"{tenant_id}:{channel}:{session}"
+
+
+def _text(msg: Any) -> str:
+    c = msg.content
+    if isinstance(c, str):
+        return c
+    return " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in c)
+
+
 def run_agent(tenant_id: str, channel: str, session: str, text: str, caller_phone: str | None = None) -> str:
-    thread_id = f"{tenant_id}:{channel}:{session}"
-    config = {"configurable": {"thread_id": thread_id, "tenant_id": tenant_id, "channel": channel,
+    tid = thread_id(tenant_id, channel, session)
+    calls.start_call(tenant_id, tid, caller_phone, channel)
+    config = {"configurable": {"thread_id": tid, "tenant_id": tenant_id, "channel": channel,
                                "caller_phone": caller_phone}, "recursion_limit": 25}
     state = get_graph().invoke({"messages": [HumanMessage(content=text[:2000])]}, config)
+    reply = "Sorry, I didn't catch that. Could you say it another way?"
     for msg in reversed(state["messages"]):
         if isinstance(msg, AIMessage) and msg.content and not msg.tool_calls:
-            c = msg.content
-            return c if isinstance(c, str) else " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in c)
-    return "Sorry, I didn't catch that. Could you say it another way?"
+            reply = _text(msg)
+            break
+    transcript = "\n".join(f"{'User' if isinstance(x, HumanMessage) else 'AI'}: {_text(x)}"
+                           for x in state["messages"]
+                           if isinstance(x, HumanMessage) or (isinstance(x, AIMessage) and x.content and not x.tool_calls))
+    try:
+        calls.refresh_outcome(tenant_id, tid, channel, transcript)
+    except Exception:  # pragma: no cover - never fail the reply because of bookkeeping
+        log.exception("could not update the conversation record")
+    return reply
 
 
 # --------------------------------------------------------------------------------------
@@ -121,10 +146,16 @@ async def chat_message(tenant_id: str, body: ChatIn, request: Request) -> dict[s
     _chat_cfg(tenant_id)
     _rate_limit(f"{request.client.host if request.client else '-'}:{tenant_id}")
     _rate_limit(f"session:{body.session_id}")
-    call_id = f"chat-{tenant_id}-{body.session_id}"
-    await run_in_threadpool(calls.start_call, tenant_id, call_id, None, "chat")
     reply = await run_in_threadpool(run_agent, tenant_id, "chat", body.session_id, body.message, None)
     return {"session_id": body.session_id, "reply": reply}
+
+
+@router.get("/api/v1/chat/{tenant_id}/info")
+async def chat_info(tenant_id: str) -> dict[str, Any]:
+    """Public details a chat front end needs (name, assistant, languages)."""
+    cfg = _chat_cfg(tenant_id)
+    return {"id": cfg.id, "name": cfg.name, "assistant_name": cfg.assistant_name, "languages": cfg.languages,
+            "business_type": cfg.business_type, "walk_in_queue": cfg.walk_in_queue.enabled}
 
 
 @router.get("/chat/{tenant_id}", response_class=HTMLResponse)
@@ -160,27 +191,36 @@ async def whatsapp_inbound(form: dict[str, str] = Depends(verify_twilio)) -> Res
     except ValueError:
         return _twiml()
     _rate_limit(f"wa:{phone}")
-    await run_in_threadpool(calls.start_call, cfg.id, f"wa-{cfg.id}-{phone}", phone, "whatsapp")
     reply = await run_in_threadpool(run_agent, cfg.id, "whatsapp", phone, form.get("Body", ""), phone)
     return _twiml(reply)
 
 
 def handle_sms_reply(tenant_id: str, phone: str, body: str, sid: str) -> str:
-    """Deterministic SMS keywords: C/YES confirm, X/CANCEL cancel, STOP opt out, START opt in."""
+    """Deterministic SMS keywords: C/YES confirm, X/CANCEL cancel, CALL callback, STOP opt out, START opt in."""
     word = body.strip().upper().split()[0] if body.strip() else ""
     with session_scope() as s:
         cfg = get_config(s, tenant_id)
         assert cfg is not None
         caller = s.scalar(select(m.Caller).where(m.Caller.tenant_id == tenant_id, m.Caller.phone == phone))
+        if caller is not None:
+            caller.phone_verified = True  # they texted from it
         base = {"business": cfg.name, "phone": cfg.business_phone or cfg.phone_number or ""}
+        lang = (caller.language if caller else None) or "en"
         if word in ("STOP", "UNSUBSCRIBE", "STOPALL", "END", "QUIT"):
             if caller:
                 caller.opted_out = True
+                caller.call_opted_out = True
             return "opted_out"  # Twilio itself replies to STOP on most numbers.
         if word in ("START", "UNSTOP"):
             if caller:
                 caller.opted_out = False
             return "opted_in"
+        if word in ("CALL", "CALLBACK"):
+            s.add(m.BusinessMessage(tenant_id=tenant_id, caller_name=(caller.name if caller and caller.name else "Unknown"),
+                                    caller_phone=phone, body="Callback requested by text message."))
+            outbox.enqueue(s, tenant_id=tenant_id, channel="sms", template="sms_callback_ack", to=phone,
+                           dedupe_key=f"reply:{sid}", values={"business": cfg.name}, caller=caller, lang=lang)
+            return "callback_requested"
         appt = None
         if caller:
             appt = s.scalar(select(m.Appointment).where(
@@ -189,20 +229,20 @@ def handle_sms_reply(tenant_id: str, phone: str, body: str, sid: str) -> str:
                 .order_by(m.Appointment.start_utc))
         if appt is None or caller is None:
             outbox.enqueue(s, tenant_id=tenant_id, channel="sms", template="sms_unknown_reply", to=phone,
-                           dedupe_key=f"reply:{sid}", values=base, caller=caller)
+                           dedupe_key=f"reply:{sid}", values=base, caller=caller, lang=lang)
             return "no_appointment"
-        vals = base | {"service": appt.service.name, "when": speak(appt.start_utc, cfg.tz),
+        vals = base | {"service": appt.service.name, "when": speak(appt.start_utc, cfg.tz, lang),
                        "cutoff": cfg.rules.cancellation_cutoff_hours}
-        if word in ("C", "Y", "YES", "CONFIRM"):
+        if word in ("C", "Y", "YES", "CONFIRM", "SI", "SÍ"):
             appt.confirmed_at = now_utc()
             outbox.enqueue(s, tenant_id=tenant_id, channel="sms", template="sms_confirm_ack", to=phone,
-                           dedupe_key=f"reply:{sid}", values=vals, caller=caller, appointment_id=appt.id)
+                           dedupe_key=f"reply:{sid}", values=vals, caller=caller, appointment_id=appt.id, lang=lang)
             return "confirmed"
-        if word in ("X", "CANCEL", "N", "NO"):
+        if word in ("X", "CANCEL", "N", "NO", "CANCELAR"):
             appt_id = appt.id
         else:
             outbox.enqueue(s, tenant_id=tenant_id, channel="sms", template="sms_unknown_reply", to=phone,
-                           dedupe_key=f"reply:{sid}", values=base, caller=caller)
+                           dedupe_key=f"reply:{sid}", values=base, caller=caller, lang=lang)
             return "unknown"
     from booking_service.service import ToolContext, cancel_appointment
 
@@ -211,7 +251,7 @@ def handle_sms_reply(tenant_id: str, phone: str, body: str, sid: str) -> str:
     if res.get("status") == "inside_cutoff":
         with session_scope() as s:
             outbox.enqueue(s, tenant_id=tenant_id, channel="sms", template="sms_cancel_too_late", to=phone,
-                           dedupe_key=f"reply:{sid}", values=vals, caller=caller)
+                           dedupe_key=f"reply:{sid}", values=vals, caller=caller, lang=lang)
         return "too_late"
     return "cancelled" if res.get("status") == "ok" else str(res.get("status"))
 

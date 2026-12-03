@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -20,8 +21,9 @@ from langgraph.prebuilt import ToolNode
 
 from appointment_agent.configuration import Configuration, ModelUnavailable, load_model
 from appointment_agent.tools import TOOLS, context_from_config
+from booking_service import models as m
 from booking_service.db import session_scope
-from booking_service.prompts import build_system_prompt
+from booking_service.prompts import build_system_prompt, tool_specs_for
 from booking_service.service import call_tool, lookup_caller
 from booking_service.tenant_config import get_config
 
@@ -82,17 +84,32 @@ def _history(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
 def agent(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     c, cfg = _cfg(config)
     caller = lookup_caller(cfg.id, c.caller_phone) if c.caller_phone else None
-    system = SystemMessage(content=build_system_prompt(cfg, "chat", caller))
+    system = SystemMessage(content=build_system_prompt(cfg, c.channel, caller))
+    allowed = {spec["name"] for spec in tool_specs_for(cfg, c.channel)}
+    t0 = time.perf_counter()
     try:
-        model = load_model(TOOLS)
+        model = load_model([t for t in TOOLS if t.name in allowed], cfg.agent_model, cfg.agent_fallback_model)
         response = model.invoke([system, *_history(state["messages"])], config)
+        _record_model_latency(cfg.id, config, t0, "ok")
     except ModelUnavailable:
         response = AIMessage(content="Sorry, our assistant is unavailable right now. Please call us on "
                                      f"{cfg.business_phone or cfg.phone_number}.")
     except Exception:
+        _record_model_latency(cfg.id, config, t0, "error")
         response = AIMessage(content="Sorry, I'm having a technical problem. Please try again in a moment, or call "
                                      f"{cfg.business_phone or cfg.phone_number}.")
     return {"messages": [response]}
+
+
+def _record_model_latency(tenant_id: str, config: RunnableConfig, t0: float, status: str) -> None:
+    """Per-step latency for the model, next to the tool timings (NFR-15)."""
+    try:
+        thread = (config.get("configurable") or {}).get("thread_id")
+        with session_scope() as s:
+            s.add(m.ToolInvocation(tenant_id=tenant_id, call_id=thread, tool="model_turn", args={}, status=status,
+                                   result_code=status, latency_ms=int((time.perf_counter() - t0) * 1000)))
+    except Exception:  # pragma: no cover
+        pass
 
 
 def route_after_agent(state: AgentState) -> Literal["tools", "__end__"]:

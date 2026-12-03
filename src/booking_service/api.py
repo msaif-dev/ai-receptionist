@@ -7,12 +7,14 @@ import secrets
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from starlette.concurrency import run_in_threadpool
 
-from booking_service import calls, scheduler, voice
+from booking_service import billing, calls, crypto, outbound, scheduler, voice
 from booking_service import models as m
+from booking_service.adapters import voice as voice_platform
 from booking_service.db import session_scope
 from booking_service.prompts import TOOL_SPECS
 from booking_service.security import hash_key, hash_password, new_api_key, require_admin, tenant_from_api_key
@@ -106,6 +108,7 @@ def set_status(tenant_id: str, status: str = Body(..., embed=True)) -> dict[str,
         if t is None:
             raise HTTPException(404, "no such tenant")
         t.status = status
+        t.config_version = (t.config_version or 0) + 1  # every worker picks this up on its next read
         s.add(m.AuditLog(tenant_id=tenant_id, actor="admin", action="status", payload={"status": status}))
     invalidate(tenant_id)
     return {"ok": True, "status": status}
@@ -188,6 +191,10 @@ def erase_caller(tenant_id: str, phone: str) -> dict[str, Any]:
         if caller is None:
             raise HTTPException(404, "no such caller")
         anon = f"erased-{caller.id}"
+        # By id or number: a first-time caller's call starts before their caller record exists.
+        voice_calls = list(s.scalars(select(m.Call.id).where(
+            m.Call.tenant_id == tenant_id, m.Call.channel == "voice",
+            or_(m.Call.caller_id == caller.id, m.Call.caller_phone == e164))))
         s.execute(update(m.Call).where(m.Call.tenant_id == tenant_id, m.Call.caller_phone == e164).values(
             transcript=None, recording_url=None, summary=None, caller_phone=None))
         s.execute(update(m.Message).where(m.Message.tenant_id == tenant_id, m.Message.caller_id == caller.id).values(
@@ -196,9 +203,82 @@ def erase_caller(tenant_id: str, phone: str) -> dict[str, Any]:
                                                   m.BusinessMessage.caller_phone == e164).values(
             body="[erased]", caller_name="[erased]", caller_phone=anon[:20]))
         s.execute(delete(m.WaitlistEntry).where(m.WaitlistEntry.caller_id == caller.id))
+        s.execute(update(m.QueueEntry).where(m.QueueEntry.caller_id == caller.id).values(status="left"))
+        s.execute(update(m.Appointment).where(m.Appointment.caller_id == caller.id).values(notes=None))
+        s.execute(update(m.OutboundCall).where(m.OutboundCall.caller_id == caller.id,
+                                               m.OutboundCall.status == "queued").values(status="skipped"))
         caller.name, caller.email, caller.phone, caller.opted_out = None, None, anon[:20], True
+        caller.call_opted_out, caller.language = True, None
         s.add(m.AuditLog(tenant_id=tenant_id, actor="admin", action="caller_erased", payload={"caller_id": caller.id}))
-    return {"ok": True}
+    deleted_at_platform = 0
+    for cid in voice_calls:  # recordings and transcripts held by the voice platform (NFR-14)
+        try:
+            voice_platform.get_platform().delete_call_data(cid)
+            deleted_at_platform += 1
+        except Exception:
+            pass
+    return {"ok": True, "voice_platform_calls_deleted": deleted_at_platform}
+
+
+CREDENTIAL_KINDS = {"hubspot_token", "crm_webhook_secret", "google_oauth"}
+
+
+@admin_router.get("/tenants/{tenant_id}/credentials")
+def list_credentials(tenant_id: str) -> dict[str, Any]:
+    with session_scope() as s:
+        return {"stored": crypto.kinds(s, tenant_id)}
+
+
+@admin_router.put("/tenants/{tenant_id}/credentials/{kind}")
+def put_credential(tenant_id: str, kind: str, secret: str = Body(..., embed=True, min_length=8)) -> dict[str, Any]:
+    if kind not in CREDENTIAL_KINDS:
+        raise HTTPException(422, f"kind must be one of {sorted(CREDENTIAL_KINDS)}")
+    try:
+        with session_scope() as s:
+            if s.get(m.Tenant, tenant_id) is None:
+                raise HTTPException(404, "no such tenant")
+            crypto.store(s, tenant_id, kind, secret)
+    except crypto.CredentialsError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "kind": kind}
+
+
+@admin_router.delete("/tenants/{tenant_id}/credentials/{kind}")
+def delete_credential(tenant_id: str, kind: str) -> dict[str, Any]:
+    with session_scope() as s:
+        return {"ok": crypto.remove(s, tenant_id, kind)}
+
+
+@admin_router.get("/billing")
+def billing_report(month: str | None = None) -> list[dict[str, Any]]:
+    """Usage and invoice amounts for every tenant for a month (YYYY-MM; default this month)."""
+    try:
+        return billing.all_usage(month)
+    except ValueError as exc:
+        raise HTTPException(422, "month must be YYYY-MM") from exc
+
+
+@admin_router.get("/billing.csv", response_class=PlainTextResponse)
+def billing_csv(month: str | None = None) -> PlainTextResponse:
+    rows = billing.all_usage(month)
+    label = rows[0]["month"] if rows else (month or "")
+    return PlainTextResponse(billing.to_csv(rows), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="usage-{label}.csv"'})
+
+
+@admin_router.get("/tenants/{tenant_id}/outbound-calls")
+def list_outbound(tenant_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    with session_scope() as s:
+        rows = s.scalars(select(m.OutboundCall).where(m.OutboundCall.tenant_id == tenant_id)
+                         .order_by(m.OutboundCall.id.desc()).limit(limit))
+        return [{"id": r.id, "kind": r.kind, "campaign": r.campaign_id, "status": r.status, "attempts": r.attempts,
+                 "scheduled_for": r.scheduled_for.isoformat(), "provider_call_id": r.provider_call_id,
+                 "last_error": r.last_error} for r in rows]
+
+
+@admin_router.post("/jobs/outbound")
+def run_outbound() -> dict[str, int]:
+    return {"placed": outbound.run()}
 
 
 @admin_router.post("/jobs/run")
@@ -234,6 +314,14 @@ def operator_metrics(days: int = 30) -> dict[str, Any]:
                 m.ToolInvocation.status == "error")) or 0
             outcomes = dict(s.execute(select(m.Call.outcome, func.count(m.Call.id)).where(
                 m.Call.tenant_id == t.id, m.Call.started_at >= since).group_by(m.Call.outcome)).all())
+            book_calls = s.scalar(select(func.count(m.Call.id)).where(
+                m.Call.tenant_id == t.id, m.Call.started_at >= since, m.Call.intent == "book")) or 0
+            booked_calls = s.scalar(select(func.count(m.Call.id)).where(
+                m.Call.tenant_id == t.id, m.Call.started_at >= since, m.Call.intent == "book",
+                m.Call.outcome == "booked")) or 0
+            turn: list[float] = [c.metrics["turn_latency_ms"] for c in s.scalars(select(m.Call).where(
+                m.Call.tenant_id == t.id, m.Call.started_at >= since, m.Call.metrics.is_not(None)))
+                if isinstance(c.metrics, dict) and isinstance(c.metrics.get("turn_latency_ms"), int | float)]
             minutes = float(secs or 0) / 60
             cost = float(cost or 0.0)
             out["tenants"].append({
@@ -241,6 +329,10 @@ def operator_metrics(days: int = 30) -> dict[str, Any]:
                 "minutes_this_month": round(month_minutes.get(t.id, 0.0), 1), "minutes_cap": t.minutes_cap,
                 "cost_usd": round(float(cost), 2), "cost_per_minute": round(float(cost) / minutes, 3) if minutes else None,
                 "appointments_created": booked, "tool_errors": errors,
+                # NFR-06: share of calls with booking intent that ended in a booking (target 85%)
+                "booking_completion_rate": round(booked_calls / book_calls, 3) if book_calls else None,
+                # NFR-01: average voice turn latency reported by the voice platform
+                "voice_turn_latency_ms": round(sum(turn) / len(turn)) if turn else None,
                 "outcomes": {str(k): v for k, v in outcomes.items()},
                 "missed_call_texts": s.scalar(select(func.count(m.Message.id)).where(
                     m.Message.tenant_id == t.id, m.Message.template == "sms_missed_call",

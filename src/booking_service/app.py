@@ -18,6 +18,8 @@ from booking_service.api import admin_router, tools_router
 from booking_service.chat import router as chat_router
 from booking_service.dashboard import router as dashboard_router
 from booking_service.db import get_engine, init_engine, run_migrations, session_scope, startup_lock
+from booking_service.oauth import router as oauth_router
+from booking_service.portal import router as portal_router
 from booking_service.privacy import configure_logging
 from booking_service.settings import get_settings, validate_for_startup
 from booking_service.tenant_config import sync_from_dir
@@ -61,6 +63,8 @@ app.include_router(voice_router)
 app.include_router(chat_router)
 app.include_router(admin_router)
 app.include_router(dashboard_router)
+app.include_router(portal_router)
+app.include_router(oauth_router)
 
 
 @app.middleware("http")

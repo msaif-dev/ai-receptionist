@@ -47,14 +47,19 @@ def _init(name: str) -> BaseChatModel:
 _cache: dict[tuple, Runnable] = {}
 
 
-def load_model(tools: list[Any]) -> Runnable:
-    """Primary model with tools bound, falling back to the second model on any error."""
+def load_model(tools: list[Any], primary: str | None = None, fallback: str | None = None) -> Runnable:
+    """Primary model with tools bound, falling back to the second model on any error.
+
+    `primary` / `fallback` are a tenant's own choice (section 5.2); otherwise AGENT_MODEL and
+    AGENT_FALLBACK_MODEL apply.
+    """
     s = get_settings()
-    key = (s.agent_model, s.agent_fallback_model, tuple(t.name for t in tools))
+    first, second = primary or s.agent_model, fallback or s.agent_fallback_model
+    key = (first, second, tuple(t.name for t in tools))
     if key in _cache:
         return _cache[key]
     models = []
-    for name in (s.agent_model, s.agent_fallback_model):
+    for name in (first, second):
         if not name:
             continue
         try:

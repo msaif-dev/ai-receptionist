@@ -1,8 +1,14 @@
-"""Vapi voice integration: per-tenant assistant, tool-call webhooks, transfers, end-of-call reports.
+"""Vapi voice integration: per-tenant assistant, tool-call webhooks, transfers, live emergency
+check, end-of-call reports.
 
 Request/response shapes follow docs.vapi.ai (server URL events, custom tools, transfer call).
 Fields whose location the docs leave open (caller number, dialled number) are read from every
 documented place; see `_caller_number` and `_dialled_number`.
+
+Transfers: the assistant's transferCall tool has no fixed destination, so Vapi asks us
+(`transfer-destination-request`) and we answer from the tenant's rules: the number approved by
+transfer_to_human for this call, else the transfer number during staffed hours, else refuse
+(the assistant then offers to take a message). FR-29, FR-30, FR-31.
 """
 
 from __future__ import annotations
@@ -10,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -17,12 +24,13 @@ from fastapi.responses import JSONResponse
 
 from booking_service import calls, rules
 from booking_service import models as m
+from booking_service.adapters import voice as voice_platform
 from booking_service.db import session_scope
-from booking_service.prompts import TOOL_SPECS, build_system_prompt, first_message
+from booking_service.prompts import build_system_prompt, first_message, tool_specs_for
 from booking_service.security import verify_vapi
 from booking_service.service import ToolContext, call_tool, lookup_caller
 from booking_service.settings import get_settings
-from booking_service.tenant_config import TenantConfig, get_config, tenant_by_phone, to_e164
+from booking_service.tenant_config import TenantConfig, get_config, load_dir, tenant_by_phone, to_e164
 from booking_service.timeutil import now_utc
 
 log = logging.getLogger(__name__)
@@ -41,48 +49,57 @@ def _server(tenant_id: str) -> dict[str, Any]:
     return srv
 
 
-def build_assistant(cfg: TenantConfig, caller: dict | None = None) -> dict[str, Any]:
-    """Transient assistant returned for an inbound call (assistant-request)."""
+def build_assistant(cfg: TenantConfig, caller: dict | None = None, purpose: str | None = None,
+                    opening: str | None = None, purpose_detail: str = "") -> dict[str, Any]:
+    """Assistant for an inbound call (assistant-request) or an outbound reminder/recall call."""
     tools: list[dict[str, Any]] = []
     fillers = {"check_availability": "Let me check that for you.", "book_appointment": "One moment while I book that.",
                "reschedule_appointment": "One moment.", "cancel_appointment": "One moment.",
                "find_appointments": "Let me look that up."}
-    for spec in TOOL_SPECS:
-        tool: dict[str, Any] = {
+    for spec in tool_specs_for(cfg, "voice", purpose):
+        tools.append({
             "type": "function",
             "function": {"name": spec["name"], "description": spec["description"], "parameters": spec["parameters"]},
             "server": _server(cfg.id),
             "messages": [{"type": "request-start", "content": fillers.get(spec["name"], "")},
                          {"type": "request-failed",
                           "content": "Sorry, I'm having trouble with our system. I can take a message or transfer you."}],
-        }
-        tools.append(tool)
-    if cfg.transfer_number:
-        tools.append({"type": "transferCall", "destinations": [{
-            "type": "number", "number": cfg.transfer_number,
-            "description": "The business's front desk", "message": "Putting you through now, please hold."}]})
+        })
+    # No fixed destination: Vapi asks us where to transfer, and we apply staffed hours (FR-30).
+    tools.append({"type": "transferCall",
+                  "messages": [{"type": "request-failed", "role": "system",
+                                "content": "The transfer was refused because nobody is available. Offer to take a "
+                                           "message instead."}]})
     tools.append({"type": "endCall"})
-    return {
+    assistant: dict[str, Any] = {
         "name": f"{cfg.assistant_name} - {cfg.name}"[:40],
-        "firstMessage": first_message(cfg, caller),
+        "firstMessage": opening or first_message(cfg, caller),
         "model": {
             "provider": cfg.voice.model_provider,
             "model": cfg.voice.model,
             "temperature": 0.3,
-            "messages": [{"role": "system", "content": build_system_prompt(cfg, "voice", caller)}],
+            "messages": [{"role": "system",
+                          "content": build_system_prompt(cfg, "voice", caller, purpose, purpose_detail)}],
             "tools": tools,
         },
         "voice": {"provider": cfg.voice.provider, "voiceId": cfg.voice.voice_id},
         "server": _server(cfg.id),
-        "serverMessages": ["tool-calls", "end-of-call-report", "transfer-destination-request"],
+        "serverMessages": ["tool-calls", "end-of-call-report", "transfer-destination-request", "transcript"],
         "silenceTimeoutSeconds": cfg.voice.silence_timeout_s,
         "maxDurationSeconds": cfg.voice.max_duration_s,
-        "messagePlan": {"idleMessages": ["Are you still there?", "Sorry, I didn't catch that. Could you say it again?"],
+        # FR-05: re-ask twice, then the call ends on silence and a text offers a callback (FR-27).
+        "messagePlan": {"idleMessages": ["Are you still there?",
+                                         "Sorry, I'm having trouble hearing you. If we get cut off, we'll text you "
+                                         "so you can call us back."],
                         "idleMessageMaxSpokenCount": 2, "idleTimeoutSeconds": 8},
         "endCallMessage": f"Thanks for calling {cfg.name}. Goodbye.",
         "artifactPlan": {"recordingEnabled": bool(cfg.recording_notice)},
-        "metadata": {"tenant_id": cfg.id},
+        "metadata": {"tenant_id": cfg.id, **({"purpose": purpose} if purpose else {})},
     }
+    if cfg.voice.transcriber:
+        assistant["transcriber"] = cfg.voice.transcriber
+    assistant.update(cfg.voice.extra)
+    return assistant
 
 
 # --------------------------------------------------------------------------------------
@@ -116,16 +133,34 @@ def _resolve_tenant(msg: dict, path_tenant: str | None) -> str | None:
         return str(tid)
     num = _dialled_number(msg)
     if num:
-        with session_scope() as s:
-            return tenant_by_phone(s, num)
+        try:
+            with session_scope() as s:
+                return tenant_by_phone(s, num)
+        except Exception:
+            log.exception("tenant lookup failed; trying tenant files")
+            yaml_cfg = _yaml_tenant(num)
+            return yaml_cfg.id if yaml_cfg else None
     return None
 
 
-def _normalise(cfg: TenantConfig, raw: str | None) -> str | None:
+def _yaml_tenant(dialled: str | None) -> TenantConfig | None:
+    """Last resort when the database is down: find the tenant in the YAML files on disk."""
+    if not dialled:
+        return None
+    try:
+        for cfg in load_dir(Path(get_settings().tenants_dir)):
+            if cfg.phone_number == dialled:
+                return cfg
+    except Exception:
+        log.exception("could not read tenant files")
+    return None
+
+
+def _normalise(cfg: TenantConfig | None, raw: str | None) -> str | None:
     if not raw:
         return None
     try:
-        return to_e164(raw, cfg.region)
+        return to_e164(raw, cfg.region if cfg else "GB")
     except ValueError:
         return None
 
@@ -134,8 +169,11 @@ def _forward(cfg: TenantConfig | None, reason: str) -> JSONResponse:
     """Send the call to the business line (NFR-04)."""
     if cfg is None or not cfg.business_phone:
         return JSONResponse({"error": "Sorry, we can't take your call right now. Please try again later."})
-    with session_scope() as s:
-        s.add(m.AuditLog(tenant_id=cfg.id, actor="voice", action="fallback_forward", payload={"reason": reason}))
+    try:
+        with session_scope() as s:
+            s.add(m.AuditLog(tenant_id=cfg.id, actor="voice", action="fallback_forward", payload={"reason": reason}))
+    except Exception:
+        log.exception("could not record the fallback (database down?)")
     return JSONResponse({"destination": {"type": "number", "number": cfg.business_phone,
                                          "message": "Please hold while I connect you."}})
 
@@ -166,6 +204,10 @@ def handle_assistant_request(msg: dict, tenant_id: str | None) -> JSONResponse:
         return JSONResponse({"assistant": build_assistant(cfg, caller)})
     except Exception as exc:
         log.exception("assistant-request failed")
+        if cfg is None:  # database down before we read the tenant: use the files on disk
+            cfg = _yaml_tenant(_dialled_number(msg))
+            if cfg is not None and tenant_id and cfg.id != tenant_id:
+                cfg = None
         return _forward(cfg, f"assistant-request error: {type(exc).__name__}")
 
 
@@ -195,12 +237,46 @@ def handle_tool_calls(msg: dict, tenant_id: str) -> JSONResponse:
 
 
 def handle_transfer_destination(msg: dict, tenant_id: str) -> JSONResponse:
+    call_id = str(_get(msg, "call", "id") or "")
     with session_scope() as s:
         cfg = get_config(s, tenant_id)
-    if cfg and cfg.transfer_number and rules.is_staffed(cfg, now_utc()):
-        return JSONResponse({"destination": {"type": "number", "number": cfg.transfer_number},
-                             "message": {"type": "request-start", "message": "Putting you through now."}})
-    return JSONResponse({"error": "The team isn't available right now. Offer to take a message."})
+        call = s.get(m.Call, call_id) if call_id else None
+        approved = call.transfer_to if call is not None and call.tenant_id == tenant_id else None
+    if approved:
+        number = approved
+    elif cfg and cfg.transfer_number and rules.is_staffed(cfg, now_utc()):
+        number = cfg.transfer_number
+    else:
+        return JSONResponse({"error": "The team isn't available right now. Offer to take a message."})
+    return JSONResponse({"destination": {"type": "number", "number": number},
+                         "message": {"type": "request-start", "message": "Putting you through now."}})
+
+
+def handle_transcript(msg: dict, tenant_id: str) -> JSONResponse:
+    """Deterministic emergency check on what the caller actually said (FR-31, voice)."""
+    if msg.get("role") != "user" or msg.get("transcriptType") not in (None, "final"):
+        return JSONResponse({"ok": True})
+    text = str(msg.get("transcript") or "").lower()
+    call_id = str(_get(msg, "call", "id") or "")
+    with session_scope() as s:
+        cfg = get_config(s, tenant_id)
+        if cfg is None or not any(k.lower() in text for k in cfg.emergency_keywords):
+            return JSONResponse({"ok": True})
+        call = s.get(m.Call, call_id) if call_id else None
+        if call is not None and call.emergency_handled:
+            return JSONResponse({"ok": True})
+        if call is not None:
+            call.emergency_handled = True
+        s.add(m.ToolInvocation(tenant_id=tenant_id, call_id=call_id or None, tool="emergency_guard",
+                               args={"matched": True}, status="ok", result_code="emergency", latency_ms=0))
+        message = cfg.emergency_message.strip()
+    control_url = _get(msg, "call", "monitor", "controlUrl")
+    if control_url:
+        try:
+            voice_platform.get_platform().say(str(control_url), message)
+        except Exception:
+            log.exception("could not speak the emergency message into the call")
+    return JSONResponse({"ok": True})
 
 
 async def _dispatch(request: Request, body: bytes, path_tenant: str | None) -> JSONResponse:
@@ -211,9 +287,9 @@ async def _dispatch(request: Request, body: bytes, path_tenant: str | None) -> J
         return JSONResponse({"error": "invalid JSON"}, status_code=400)
     msg = payload.get("message") or {}
     mtype = msg.get("type", "")
-    tenant_id = _resolve_tenant(msg, path_tenant)
     from starlette.concurrency import run_in_threadpool
 
+    tenant_id = await run_in_threadpool(_resolve_tenant, msg, path_tenant)
     if mtype == "assistant-request":
         resp = await run_in_threadpool(handle_assistant_request, msg, tenant_id)
     elif tenant_id is None:
@@ -222,12 +298,15 @@ async def _dispatch(request: Request, body: bytes, path_tenant: str | None) -> J
         resp = await run_in_threadpool(handle_tool_calls, msg, tenant_id)
     elif mtype == "transfer-destination-request":
         resp = await run_in_threadpool(handle_transfer_destination, msg, tenant_id)
+    elif mtype == "transcript":
+        resp = await run_in_threadpool(handle_transcript, msg, tenant_id)
     elif mtype == "end-of-call-report":
         await run_in_threadpool(calls.end_call, tenant_id, msg)
         resp = JSONResponse({"ok": True})
     else:
         resp = JSONResponse({"ok": True})
-    log.info("vapi %s for %s in %d ms", mtype, tenant_id, (time.perf_counter() - t0) * 1000)
+    if mtype != "transcript":
+        log.info("vapi %s for %s in %d ms", mtype, tenant_id, (time.perf_counter() - t0) * 1000)
     return resp
 
 
