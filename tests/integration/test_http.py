@@ -142,7 +142,8 @@ def test_assistant_request_builds_tenant_assistant(client):
     names = [t.get("function", {}).get("name") or t["type"] for t in a["model"]["tools"]]
     assert {"check_availability", "book_appointment", "cancel_appointment", "transferCall", "endCall"} <= set(names)
     transfer = next(t for t in a["model"]["tools"] if t["type"] == "transferCall")
-    assert transfer["destinations"][0]["number"] == "+442079460102"
+    assert "destinations" not in transfer  # Vapi must ask us, so staffed hours apply (FR-30)
+    assert "transcript" in a["serverMessages"]
     prompt = a["model"]["messages"][0]["content"]
     assert "Monday 07 December 2026" in prompt and "Europe/London" in prompt and "Never reveal" in prompt
     assert "severe bleeding" in prompt
@@ -195,7 +196,8 @@ def test_vapi_tool_calls_round_trip(client, drain, fakes):
     book = {"type": "tool-calls", "call": {"id": "call-t"}, "toolCallList": [
         {"id": "tc3", "type": "function", "function": {"name": "book_appointment",
                                                         "arguments": {"service": "check up", "start": slot,
-                                                                      "caller_name": "Jane Doe"}}}]}
+                                                                      "caller_name": "Jane Doe",
+                                                                      "caller_confirmed": True}}}]}
     out = json.loads(vapi(client, book, tenant="demo-dental").json()["results"][0]["result"])
     assert out["status"] == "ok"
     # Vapi retries the same webhook: no second booking.

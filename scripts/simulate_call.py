@@ -85,7 +85,8 @@ def main() -> int:
             av = c.tool("check_availability", service="check-up", date_from=str(datetime.now(UTC).date() + timedelta(days=1)),
                         preferred_time="morning")
             if av.get("slots"):
-                c.tool("book_appointment", service="check-up", start=av["slots"][0]["start"], caller_name="Jane Doe")
+                c.tool("book_appointment", service="check-up", start=av["slots"][0]["start"], caller_name="Jane Doe",
+                       caller_confirmed=True)
         elif flow == "question":
             c.tool("get_business_info", topic="is there parking")
             c.tool("get_business_info", topic="do you sell gift vouchers")
@@ -94,13 +95,15 @@ def main() -> int:
             if not found.get("appointments"):
                 print("  (no appointment: run --flow book first)")
             elif flow == "cancel":
-                c.tool("cancel_appointment", appointment_id=found["appointments"][0]["appointment_id"])
+                c.tool("cancel_appointment", appointment_id=found["appointments"][0]["appointment_id"],
+                       caller_confirmed=True)
             else:
                 appt = found["appointments"][0]
                 day = datetime.fromisoformat(appt["start"]).date() + timedelta(days=1)
                 av = c.tool("check_availability", service=appt["service"], date=str(day))
                 if av.get("slots"):
-                    c.tool("reschedule_appointment", appointment_id=appt["appointment_id"], new_start=av["slots"][0]["start"])
+                    c.tool("reschedule_appointment", appointment_id=appt["appointment_id"], new_start=av["slots"][0]["start"],
+                           caller_confirmed=True)
         elif flow == "transfer":
             c.tool("transfer_to_human", reason="caller asked for a person")
         c.end()

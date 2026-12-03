@@ -25,7 +25,8 @@ def _race(update_tenant, n: int = N) -> list[dict]:
                           caller_phone=f"+4479111234{i:02d}")
         barrier.wait()
         r = call_tool(ctx, "book_appointment", {"service": "Check-up", "start": "2026-12-08T10:00",
-                                                "caller_name": f"Caller {i}"})
+                                                "caller_name": f"Caller {i}",
+                                                "caller_confirmed": True})
         with lock:
             results.append(r)
 

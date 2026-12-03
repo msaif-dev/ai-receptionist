@@ -36,6 +36,8 @@ USE_PG = os.environ.get("TEST_DB") == "postgres"
 FROZEN = dt.datetime(2026, 12, 7, 9, 0, tzinfo=dt.UTC)  # Monday
 
 # Valid-format numbers (never contacted: all senders are fakes).
+WRITE_TOOLS = {"book_appointment", "reschedule_appointment", "cancel_appointment"}
+
 CALLER = "+447911123456"
 CALLER2 = "+447911123457"
 CALLER3 = "+447911123458"
@@ -140,18 +142,24 @@ def clock():
 @pytest.fixture
 def fakes():
     """In-memory SMS / email / WhatsApp senders and a Google-calendar stand-in."""
+    from booking_service import integrations
     from booking_service.adapters import calendar as cal
     from booking_service.adapters import messaging
+    from booking_service.adapters import voice as voice_platform
 
     senders = {ch: messaging.SimulatedSender(ch) for ch in ("sms", "email", "whatsapp")}
+    simvoice = voice_platform.SimulatedVoice()
+    voice_platform.register(simvoice)
     for ch, snd in senders.items():
         messaging.register(ch, snd)
     memcal = cal.MemoryCalendar()
     cal.register("google", memcal)
     yield {"sms": senders["sms"].outbox, "email": senders["email"].outbox, "whatsapp": senders["whatsapp"].outbox,
-           "calendar": memcal}
+           "calendar": memcal, "voice": simvoice}
     messaging._overrides.clear()
     cal._registry.clear()
+    integrations._overrides.clear()
+    voice_platform.register(None)
 
 
 @pytest.fixture(autouse=True)
@@ -191,6 +199,8 @@ def tool(ctx):
     from booking_service.service import call_tool
 
     def run(name: str, _ctx=None, **args):  # type: ignore[no-untyped-def]
+        if name in WRITE_TOOLS:
+            args.setdefault("caller_confirmed", True)  # the caller said yes to the read-back
         return call_tool(_ctx or ctx(), name, args)
 
     return run

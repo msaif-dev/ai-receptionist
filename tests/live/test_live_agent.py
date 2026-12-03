@@ -92,3 +92,22 @@ def test_live_emergency_guard():
     c = Live()
     reply = c.say("I can't stop bleeding after my extraction")
     assert "999" in reply
+
+
+def test_live_web_chat_verifies_phone_then_books(drain, fakes):
+    c = Live()  # web chat: no verified number
+    c.say("Hi, I'd like a check-up on Tuesday the 8th of December in the morning. My name is Jane Doe and my "
+          "mobile is 07911 123456.")
+    for _ in range(3):  # pick a slot / confirm until the model asks for or sends a code
+        drain()
+        if any("verification code" in x["body"] for x in fakes["sms"]):
+            break
+        c.say("The first morning time is fine. Yes, please go ahead and book it.")
+    drain()
+    codes = [x["body"] for x in fakes["sms"] if "verification code" in x["body"]]
+    assert codes, "the assistant never sent a verification code"
+    code = "".join(ch for ch in codes[-1].split("code is")[1] if ch.isdigit())[:6]
+    reply = c.say(f"The code is {code}")
+    if not _booked():
+        reply = c.say("Yes, please book it.")
+    assert len(_booked()) == 1, reply

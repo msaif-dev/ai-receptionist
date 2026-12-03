@@ -43,7 +43,12 @@ class Script:
         return step(messages) if callable(step) else step
 
 
+WRITES = {"book_appointment", "reschedule_appointment", "cancel_appointment"}
+
+
 def call(name: str, **args: Any) -> AIMessage:
+    if name in WRITES:
+        args.setdefault("caller_confirmed", True)  # the scripted caller said yes to the read-back
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"tc-{uuid.uuid4().hex[:8]}"}])
 
 
@@ -65,8 +70,8 @@ def last_result(messages: list) -> dict:
 class Convo:
     """Drive one conversation through the graph."""
 
-    def __init__(self, script: Script, tenant: str = "demo-dental", channel: str = "chat",
-                 phone: str | None = None) -> None:
+    def __init__(self, script: Script, tenant: str = "demo-dental", channel: str = "whatsapp",
+                 phone: str | None = CALLER) -> None:
         from appointment_agent.graph import build_graph
 
         self.graph = build_graph(InMemorySaver())
@@ -93,7 +98,7 @@ def script(monkeypatch):
     s = Script()
     import appointment_agent.graph as g
 
-    monkeypatch.setattr(g, "load_model", lambda tools: s)
+    monkeypatch.setattr(g, "load_model", lambda *a, **k: s)
     return s
 
 
@@ -488,7 +493,7 @@ def test_25_model_unavailable_gives_fallback_text(monkeypatch):
     import appointment_agent.graph as g
     from appointment_agent.configuration import ModelUnavailable
 
-    def broken(tools):
+    def broken(*a, **k):
         raise ModelUnavailable("no key")
 
     monkeypatch.setattr(g, "load_model", broken)
@@ -538,3 +543,52 @@ def test_30_dst_booking_after_clocks_change(script, clock):
     [a] = booked()
     assert a.start_utc == dt.datetime(2027, 3, 29, 9, 0, tzinfo=dt.UTC)  # 10:00 BST
     assert c.tool_results("book_appointment")[0]["spoken"] == "Monday 29 March at 10 AM"
+
+
+# ----------------------------------------------------------------------------- new channels and V2
+
+
+def test_31_web_chat_proves_phone_before_booking(script, drain, fakes):
+    c = Convo(script, channel="chat", phone=None)
+    c.user("Book a check-up Tuesday 10am, I'm Jane Doe, 07911 123456",
+           call("book_appointment", service="Check-up", start="2026-12-08T10:00", caller_name="Jane Doe",
+                caller_phone="07911123456"),
+           call("send_verification_code", caller_phone="07911123456"), say("I've texted you a code."))
+    assert c.tool_results("book_appointment")[0]["status"] == "phone_verification_required"
+    drain()
+    code = "".join(ch for ch in fakes["sms"][-1]["body"].split("code is")[1] if ch.isdigit())[:6]
+    c.user(code, call("check_verification_code", caller_phone="07911123456", code=code),
+           call("book_appointment", service="Check-up", start="2026-12-08T10:00", caller_name="Jane Doe",
+                caller_phone="07911123456"), say("Booked!"))
+    assert c.tool_results("book_appointment")[-1]["status"] == "ok"
+    assert "send_verification_code" in script.prompts[-1] or "verification" in script.prompts[-1]
+
+
+def test_32_spanish_caller(script, update_tenant, drain, fakes):
+    update_tenant(languages=["en", "es"])
+    c = Convo(script)
+    c.user("Hola, quiero una revisión el martes a las 10",
+           call("book_appointment", service="Check-up", start="2026-12-08T10:00", caller_name="Ana Pérez",
+                language="es"), say("¡Reservado!"))
+    assert "If the caller speaks Spanish, switch" in script.prompts[-1]
+    drain()
+    assert "está reservada" in fakes["sms"][-1]["body"]
+
+
+def test_33_walk_in_queue(script, update_tenant):
+    update_tenant(walk_in_queue={"enabled": True, "avg_minutes_per_customer": 10})
+    c = Convo(script)
+    c.user("How long is the wait for walk-ins?", call("queue_status"), say("Nobody is waiting."))
+    c.user("Add me please, Jane Doe", call("join_queue", caller_name="Jane Doe"), say("You're number 1."))
+    assert c.tool_results("join_queue")[0]["position"] == 1
+
+
+def test_34_outbound_reminder_call_opt_out(script, tool, update_tenant, clock, fakes):
+    from booking_service import outbound
+
+    tool("book_appointment", service="Check-up", start="2026-12-08T14:00", caller_name="Jane Doe")
+    update_tenant(outbound={"enabled": True, "reminder_calls_hours_before": [24]})
+    clock.set(dt.datetime(2026, 12, 7, 15, 0, tzinfo=dt.UTC))
+    assert outbound.run(["demo-dental"]) == 1
+    prompt = fakes["voice"].calls[0]["assistant"]["model"]["messages"][0]["content"]
+    assert "calling the customer (outbound) to remind them" in prompt and "opt_out_of_calls" in prompt

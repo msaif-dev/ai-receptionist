@@ -66,5 +66,5 @@ def test_alerts_error_rate_minutes_and_dedupe(tool, monkeypatch, update_tenant, 
 
 def test_run_once_reports_each_job():
     out = scheduler.run_once()
-    assert set(out) == {"reminders", "completed", "purged", "outbox", "alerts"}
+    assert set(out) == {"reminders", "completed", "purged", "outbound_calls", "outbox", "alerts"}
     assert all(v >= 0 for v in out.values())

@@ -150,11 +150,11 @@ def test_sms_only_goes_to_verified_caller_on_voice(tool, drain, fakes):
     assert [x["to"] for x in fakes["sms"]] == [CALLER]
 
 
-def test_chat_channel_sms_daily_cap(tool, ctx, drain, fakes):
-    chat = ctx(channel="chat", session=None, phone=None)
+def test_sms_daily_cap_per_number(tool, ctx, drain, fakes):
+    api = ctx(channel="api", session=None, phone=None)
     for day in range(8, 16):
         start = f"2026-12-{day:02d}T10:00"
-        tool("book_appointment", _ctx=chat, service="Check-up", start=start, caller_name="Spam Target",
+        tool("book_appointment", _ctx=api, service="Check-up", start=start, caller_name="Spam Target",
              caller_phone=CALLER2)
     drain()
     assert len([x for x in fakes["sms"] if x["to"] == CALLER2]) == 6  # SMS_DAILY_CAP_PER_NUMBER
@@ -195,7 +195,7 @@ def test_transfer_and_take_message(tool, clock, drain, fakes):
     assert fakes["email"][0]["to"] == "frontdesk@example.com" and "Please call me" in fakes["email"][0]["body"]
 
 
-def test_calendar_sync_retries_and_busy_blocks(tool, update_tenant, drain, fakes):
+def test_calendar_sync_retries_and_busy_blocks(tool, update_tenant, drain, fakes, clock):
     update_tenant(calendar={"provider": "google", "calendar_id": "clinic@example.com"})
     cal = fakes["calendar"]
     cal.fail = True
@@ -205,6 +205,10 @@ def test_calendar_sync_retries_and_busy_blocks(tool, update_tenant, drain, fakes
     with session_scope() as s:
         assert s.get(m.Appointment, r["appointment_id"]).calendar_sync == "retry"
     cal.fail = False
+    drain()  # backoff: not retried yet
+    with session_scope() as s:
+        assert s.get(m.Appointment, r["appointment_id"]).calendar_sync == "retry"
+    clock.advance(minutes=3)
     drain()
     with session_scope() as s:
         a = s.get(m.Appointment, r["appointment_id"])

@@ -125,17 +125,25 @@ def test_google_calendar_adapter(monkeypatch, no_sleep):
     g._lock = threading.Lock()
     start = dt.datetime(2026, 12, 8, 10, 0, tzinfo=dt.UTC)
     seen = _fake(monkeypatch, [
-        (200, {"calendars": {"c@x": {"busy": [{"start": "2026-12-08T10:00:00Z", "end": "2026-12-08T11:00:00Z"}]}}}),
+        (200, {"items": [
+            {"id": "staff1", "start": {"dateTime": "2026-12-08T10:00:00Z"}, "end": {"dateTime": "2026-12-08T11:00:00Z"}},
+            {"id": "ours", "start": {"dateTime": "2026-12-08T12:00:00Z"}, "end": {"dateTime": "2026-12-08T13:00:00Z"},
+             "extendedProperties": {"private": {"ai_receptionist": "1"}}},
+            {"id": "free", "transparency": "transparent", "start": {"dateTime": "2026-12-08T14:00:00Z"},
+             "end": {"dateTime": "2026-12-08T15:00:00Z"}},
+        ]}),
         (200, {"id": "abc123"}),
         (409, {"error": "duplicate"}),
         (200, {}),
         (404, {}),
     ])
-    busy = g.busy("c@x", start, start + dt.timedelta(hours=8))
-    assert busy == [(start, start + dt.timedelta(hours=1))]
+    busy = g.busy("c@x", start, start + dt.timedelta(hours=8), timeout=1.5)
+    assert busy == [(start, start + dt.timedelta(hours=1))]  # our own and "free" events don't block
+    assert seen[0]["timeout"] == 1.5 and seen[0]["method"] == "GET"
     ev = cal.EventData("Check-up - Jane", "d", start, start + dt.timedelta(minutes=30), "Europe/London")
     assert g.create_event("c@x", ev, "ab-12") == "abc123"
     assert seen[1]["json"]["id"] == "ab12" and seen[1]["headers"]["Authorization"] == "Bearer tkn"
+    assert seen[1]["json"]["extendedProperties"]["private"]["ai_receptionist"] == "1"
     assert g.create_event("c@x", ev, "ab-12") == "ab12"  # retried create is idempotent
     g.update_event("c@x", "ab12", ev)
     g.delete_event("c@x", "gone")  # already deleted is fine
