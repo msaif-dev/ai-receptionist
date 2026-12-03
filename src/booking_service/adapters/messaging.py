@@ -53,6 +53,7 @@ class TwilioSender:
             f"https://api.twilio.com/2010-04-01/Accounts/{s.twilio_account_sid}/Messages.json",
             auth=(s.twilio_account_sid, s.twilio_auth_token),
             data={"To": to, "From": sender, "Body": body},
+            idempotent=False,  # never resend an SMS that may already have gone out (NFR-08)
         )
         return SendResult("sent", resp.json().get("sid"))
 
