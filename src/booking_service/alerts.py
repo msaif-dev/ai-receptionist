@@ -15,6 +15,7 @@ from booking_service.calls import minutes_this_month
 from booking_service.db import session_scope
 from booking_service.settings import get_settings
 from booking_service.templates import render
+from booking_service.tenant_config import get_config
 from booking_service.timeutil import now_utc
 
 log = logging.getLogger(__name__)
@@ -78,10 +79,21 @@ def check_all() -> list[str]:
                        f"{msg.tenant_id} failed: {msg.last_error}", msg.tenant_id):
             raised.append("message_failed")
     month = now.strftime("%Y-%m")
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     for tid, cap in tenants:
-        if cap:
-            used = minutes_this_month(tid)
-            if used >= 0.8 * cap and raise_alert("minutes_80", f"minutes80:{tid}:{month}",
-                                                 f"{tid} has used {used:.0f} of {cap} minutes this month.", tid):
-                raised.append("minutes_80")
+        used = minutes_this_month(tid)
+        if cap and used >= 0.8 * cap and raise_alert("minutes_80", f"minutes80:{tid}:{month}",
+                                                     f"{tid} has used {used:.0f} of {cap} minutes this month.", tid):
+            raised.append("minutes_80")
+        if used >= 10:  # NFR-17: variable cost per minute against the tenant's target
+            with session_scope() as s:
+                cost = s.scalar(select(func.coalesce(func.sum(m.Call.cost), 0.0)).where(
+                    m.Call.tenant_id == tid, m.Call.started_at >= month_start, m.Call.channel == "voice")) or 0.0
+                cfg = get_config(s, tid)
+            target = cfg.cost_per_minute_target if cfg else 0.15
+            per_min = float(cost) / used
+            if per_min > target and raise_alert("cost_per_minute", f"cpm:{tid}:{month}",
+                                                f"{tid} costs ${per_min:.3f} per minute this month "
+                                                f"(target ${target:.2f}).", tid):
+                raised.append("cost_per_minute")
     return raised
